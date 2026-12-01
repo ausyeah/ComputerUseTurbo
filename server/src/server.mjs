@@ -274,17 +274,78 @@ const BATCH_TOOLS = [
   'run_command',
 ];
 
+/// Step fields carry short descriptions: the full ones on the action tools are already in
+/// the tool list, and repeating them inside run_steps doubled the size of the whole schema
+/// set — paid on every request.
+const stepApp = appField.optional().describe("this step's app (default: the batch app)");
+const stepElement = z.number().int().min(0).describe('element number');
+const stepElementOpt = stepElement.optional();
+const stepX = z.number().min(0).describe('screenshot pixel x');
+const stepY = z.number().min(0).describe('screenshot pixel y');
+
+const STEP_FIELDS = {
+  click_at: z.strictObject({
+    element: stepElementOpt,
+    x: stepX.optional(),
+    y: stepY.optional(),
+    button: z.enum(['left', 'right', 'middle']).optional().describe('left (default) / right / middle'),
+    times: z.number().int().min(1).max(3).optional().describe('1 click (default), 2 double, 3 triple'),
+  }),
+  scroll_view: z.strictObject({
+    element: stepElementOpt,
+    x: stepX.optional(),
+    y: stepY.optional(),
+    direction: z.enum(['up', 'down', 'left', 'right']).describe('direction'),
+    pages: z.number().min(0.1).max(20).optional().describe('pages (default 1)'),
+  }),
+  drag_item: z.strictObject({
+    start_x: stepX.describe('start x'),
+    start_y: stepY.describe('start y'),
+    end_x: stepX.describe('end x'),
+    end_y: stepY.describe('end y'),
+  }),
+  write_text: z.strictObject({
+    text: z.string().min(1).max(MAX_TYPE_TEXT_CHARS).describe('text to type; "\\n" = Return'),
+    element: stepElementOpt,
+  }),
+  send_keys: z.strictObject({
+    combo: z.string().trim().min(1).max(100).describe('key or chord, e.g. "Return", "ctrl+a"'),
+  }),
+  fill_value: z.strictObject({
+    element: stepElement,
+    value: z.string().describe('new value ("" clears)'),
+  }),
+  pick_text: z.strictObject({
+    element: stepElement,
+    text: z.string().min(1).describe('exact text to find'),
+    text_before: z.string().optional().describe('text right before it'),
+    text_after: z.string().optional().describe('text right after it'),
+    mode: z.enum(['select', 'caret_before', 'caret_after']).optional().describe('select (default) / caret_before / caret_after'),
+  }),
+  invoke_action: z.strictObject({
+    element: stepElement,
+    name: z.string().trim().min(1).max(200).describe('action name from actions='),
+  }),
+  paste_text: z.strictObject({
+    text: z.string().min(1).max(MAX_TYPE_TEXT_CHARS).describe('content to paste'),
+    format: z.enum(['text', 'markdown', 'html']).optional().describe('text (default) / markdown / html'),
+  }),
+  run_command: z.strictObject({
+    command: z.string().trim().min(1).max(1000).describe('command as find_command lists it'),
+  }),
+};
+
 /** One run_steps step: an action tool's arguments plus `tool` (and optionally its own `app`), or a pause. */
 const stepSchema = z.discriminatedUnion('tool', [
   ...BATCH_TOOLS.map((name) =>
-    BASE_SCHEMAS[name].omit({ app: true }).extend({
+    STEP_FIELDS[name].extend({
       tool: z.literal(name),
-      app: appField.optional().describe('Another app for this step (default: the batch\'s app).'),
+      app: stepApp,
     }),
   ),
   z.strictObject({
     tool: z.literal('pause'),
-    ms: z.number().int().min(10).max(MAX_BATCH_PAUSE_MS).describe('Wait this long (10-5000 ms) before the next step.'),
+    ms: z.number().int().min(10).max(MAX_BATCH_PAUSE_MS).describe('wait ms (10-5000)'),
   }),
 ]);
 

@@ -335,7 +335,8 @@ struct Overlay {
     palette: Palette,
     /// The soft halo around the capsule, built from an SDF mask (white RGB, alpha = falloff)
     /// so it is tinted per frame without re-uploading anything.
-    glow: egui::TextureHandle,
+    glow_core: egui::TextureHandle,
+    glow_bloom: egui::TextureHandle,
     /// The frosted backdrop under the capsule: the screen behind it, blurred by hand.
     glass: Option<egui::TextureHandle>,
     glass_seen: Vec<Color32>,
@@ -356,7 +357,7 @@ struct Overlay {
 const PILL_W: f32 = 320.0;
 const PILL_H: f32 = 34.0;
 /// Room around the capsule for the breathing halo.
-const GLOW: f32 = 30.0;
+const GLOW: f32 = 38.0;
 const OVERLAY_SIZE: [f32; 2] = [PILL_W + 2.0 * GLOW, PILL_H + 2.0 * GLOW];
 const OVERLAY_Y: f32 = -12.0;
 
@@ -447,13 +448,16 @@ impl eframe::App for Overlay {
             .show(ctx, |ui| {
                 let window = ui.max_rect();
                 let pill = egui::Rect::from_center_size(window.center(), vec2(PILL_W, PILL_H));
-                let tint = glow_tint(t, pulse, self.stopped, self.dark);
-                ui.painter().image(
-                    self.glow.id(),
-                    window,
-                    egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    tint,
-                );
+                let (core_tint, bloom_tint, rim_light) = glow_palette(t, pulse, self.stopped, self.dark);
+                let full = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                // A soft capsule shadow seats the pane on a light page; on a dark desktop it
+                // would read as a dirty smudge, so it only appears in the light appearance.
+                if !self.dark {
+                    let sh = window.translate(vec2(0.0, 1.5));
+                    ui.painter().image(self.glow_bloom.id(), sh, full, Color32::from_black_alpha(16));
+                }
+                ui.painter().image(self.glow_bloom.id(), window, full, bloom_tint);
+                ui.painter().image(self.glow_core.id(), window, full, core_tint);
                 let rounding = Rounding::same(PILL_H * 0.5);
                 let glass = if glass_off() { None } else { self.glass.as_ref() };
                 let flat = std::env::var_os("CUT_GLASS_FLAT").is_some();
@@ -471,9 +475,9 @@ impl eframe::App for Overlay {
                     ui.painter().rect_filled(pill, rounding, glass_tint(self.dark));
                     // A dark hairline keeps a white pane visible on a white page; the bright
                     // rim on top gives it the curved-glass highlight.
-                    ui.painter().rect_stroke(pill, rounding, Stroke::new(1.0_f32, Color32::from_black_alpha(16)));
+                    ui.painter().rect_stroke(pill, rounding, Stroke::new(1.0_f32, Color32::from_black_alpha(10)));
                     ui.painter().add(egui::Shape::mesh(glass_sheen(pill)));
-                    ui.painter().add(egui::Shape::mesh(glass_rim(pill)));
+                    ui.painter().add(egui::Shape::mesh(glass_rim(pill, rim_light)));
                 }
                 let _ = p.border;
                 let c = pos2(pill.left() + 19.0, pill.center().y);
@@ -526,7 +530,8 @@ pub fn run_overlay() -> eframe::Result<()> {
                 // The pane is white glass in both appearances, so its content keeps the
                 // light treatment (dark text); only the halo follows the system theme.
                 palette: Palette::for_mode(false),
-                glow: glow_texture(&cc.egui_ctx),
+                glow_core: glow_texture(&cc.egui_ctx, "cut-overlay-glow-core", 6.0),
+                glow_bloom: glow_texture(&cc.egui_ctx, "cut-overlay-glow-bloom", 12.0),
                 glass: None,
                 glass_seen: Vec::new(),
                 dark: system_dark(),
@@ -623,7 +628,11 @@ fn glass_mesh(pill: egui::Rect, tex: egui::TextureId) -> egui::Mesh {
 
 /// The glossy rim of the glass: bright along the top, almost gone at the bottom, with a
 /// faint dark hairline so a white pane still reads as an edge on a white page.
-fn glass_rim(pill: egui::Rect) -> egui::Mesh {
+fn glass_rim(pill: egui::Rect, light: (u8, u8, u8)) -> egui::Mesh {
+    // The rim picks up a little of the halo's colour, so the capsule looks lit by its own
+    // glow instead of sitting next to it.
+    let mix = |v: u8| (255.0 * 0.74 + v as f32 * 0.26) as u8;
+    let (lr, lg, lb) = (mix(light.0), mix(light.1), mix(light.2));
     let center = pill.center();
     let r = pill.height() * 0.5;
     let steps = 28;
@@ -634,13 +643,13 @@ fn glass_rim(pill: egui::Rect) -> egui::Mesh {
     for p in &outer_pts {
         let t = ((p.y - pill.top()) / pill.height()).clamp(0.0, 1.0);
         let a = (30.0 + 190.0 * (1.0 - t).powf(1.7)) as u8;
-        mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: egui::Pos2::ZERO, color: Color32::from_rgba_unmultiplied(255, 255, 255, a) });
+        mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: egui::Pos2::ZERO, color: Color32::from_rgba_unmultiplied(lr, lg, lb, a) });
     }
     for p in &outer_pts {
         let pos = center + (*p - center) * (1.0 - inner);
         let t = ((pos.y - pill.top()) / pill.height()).clamp(0.0, 1.0);
         let a = (16.0 + 104.0 * (1.0 - t).powf(1.7)) as u8;
-        mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::Pos2::ZERO, color: Color32::from_rgba_unmultiplied(255, 255, 255, a) });
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::Pos2::ZERO, color: Color32::from_rgba_unmultiplied(lr, lg, lb, a) });
     }
     let per = outer_pts.len() as u32;
     for i in 0..per {
@@ -937,14 +946,13 @@ fn overlay_window(frame: &eframe::Frame) {
 
 /// Builds the halo once: a Gaussian falloff from the capsule's rounded-rectangle SDF,
 /// stored as a white texture whose alpha carries the shape. Each frame only tints it.
-fn glow_texture(ctx: &egui::Context) -> egui::TextureHandle {
+fn glow_texture(ctx: &egui::Context, name: &str, sigma: f32) -> egui::TextureHandle {
     let w = OVERLAY_SIZE[0] as usize;
     let h = OVERLAY_SIZE[1] as usize;
     let mut img = egui::ColorImage::new([w, h], Color32::TRANSPARENT);
     let hw = PILL_W * 0.5;
     let hh = PILL_H * 0.5;
     let r = PILL_H * 0.5;
-    let sigma = 9.5_f32;
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     for y in 0..h {
@@ -963,33 +971,62 @@ fn glow_texture(ctx: &egui::Context) -> egui::TextureHandle {
             if a < 0.002 {
                 continue;
             }
+            // A little grain in the falloff: 8-bit alpha bands into rings on a large soft
+            // glow, and that banding is what reads as plastic. Dither it away.
+            let n = ((x as f32 * 12.9898 + y as f32 * 78.233).sin() * 43758.5453).fract().abs();
+            // Fade the last pixels to zero so a wide bloom does not end in a hard rectangle
+            // at the window edge.
+            let edge = (x as f32).min((w - 1 - x) as f32).min(y as f32).min((h - 1 - y) as f32);
+            let mask = (edge / 12.0).clamp(0.0, 1.0);
+            // End the halo on a capsule offset from the pill instead of on the window
+            // rectangle: its silhouette stays a stadium at every distance, so no square
+            // outline can show up around the glow.
+            let fade = ((32.0 - d) / 10.0).clamp(0.0, 1.0);
+            let a = (a * (0.965 + 0.07 * n) * mask * mask * (3.0 - 2.0 * mask) * fade * fade * (3.0 - 2.0 * fade)).min(1.0);
             img[(x, y)] = Color32::from_rgba_unmultiplied(255, 255, 255, (a * 255.0) as u8);
         }
     }
-    ctx.load_texture("cut-overlay-glow", img, egui::TextureOptions::LINEAR)
+    ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
 }
 
 /// Tint for the halo: one palette on dark desktops (emitted light) and one on light ones
 /// (a coloured shadow), always following the system appearance.
-fn glow_tint(t: f32, pulse: f32, stopped: bool, dark: bool) -> Color32 {
-    if stopped {
-        let (r, g, b) = hsv_rgb(0.985, 0.75, 1.0);
-        return Color32::from_rgba_unmultiplied(r, g, b, (0.22 * 255.0) as u8);
-    }
+fn glow_palette(t: f32, pulse: f32, stopped: bool, dark: bool) -> (Color32, Color32, (u8, u8, u8)) {
     let tau = std::f32::consts::TAU;
-    // Idle breathing: a slow swell about every 4.6 s, deep enough to read at a glance.
+    if stopped {
+        let a = 0.16 + 0.05 * (0.5 + 0.5 * (t * tau / 3.6).sin());
+        return (
+            Color32::from_rgba_unmultiplied(255, 214, 210, (a * 230.0) as u8),
+            Color32::from_rgba_unmultiplied(214, 64, 52, (a * 150.0) as u8),
+            (255, 196, 190),
+        );
+    }
+    // Two drifts at different speeds so the hue never reads as an obvious loop.
     let breath = 0.5 + 0.5 * (t * tau / 4.6).sin();
-    let (hue, sat, lo, hi) = if dark {
-        // Dark desktop: emitted light in violet-blue, breathing wide.
-        (0.595 + 0.045 * (t * tau / 16.0).sin(), 0.86, 0.10, 0.40)
+    let hue = if dark {
+        // Dark desktop: blue drifting into violet.
+        0.600 + 0.080 * (t * tau / 9.0).sin() + 0.020 * (t * tau / 3.1).sin() + 0.030 * pulse
     } else {
-        // Light desktop: a coloured shadow in teal, lower and softer.
-        (0.500 + 0.040 * (t * tau / 14.0).sin(), 0.78, 0.07, 0.28)
+        // Light desktop: a warm violet-pink shadow reads on a white page; a cool cyan at
+        // low alpha disappears into it.
+        0.840 + 0.055 * (t * tau / 10.5).sin() + 0.018 * (t * tau / 3.4).sin() + 0.025 * pulse
     };
-    let idle = lo + (hi - lo) * breath;
-    let strength = (idle + 0.60 * pulse).min(0.92);
-    let (r, g, b) = hsv_rgb(hue, sat, 1.0);
-    Color32::from_rgba_unmultiplied(r, g, b, (strength * 255.0) as u8)
+    // Light has a white-hot core and a saturated outer bloom, the way a real glow reads;
+    // a single flat colour is exactly what looks like plastic.
+    let bloom_hue = hue + if dark { 0.055 } else { 0.045 };
+    let (cr, cg, cb) = hsv_rgb(hue, if dark { 0.34 } else { 0.28 }, 1.0);
+    let (br, bg, bb) = hsv_rgb(bloom_hue, if dark { 0.96 } else { 0.80 }, 1.0);
+    let (a_core, a_bloom) = if dark {
+        ((0.12 + 0.19 * breath + 0.42 * pulse).min(0.82), (0.10 + 0.18 * breath + 0.30 * pulse).min(0.60))
+    } else {
+        // A coloured shadow needs more body than emitted light to register on white.
+        ((0.14 + 0.20 * breath + 0.40 * pulse).min(0.78), (0.13 + 0.20 * breath + 0.32 * pulse).min(0.62))
+    };
+    (
+        Color32::from_rgba_unmultiplied(cr, cg, cb, (a_core * 255.0) as u8),
+        Color32::from_rgba_unmultiplied(br, bg, bb, (a_bloom * 255.0) as u8),
+        hsv_rgb(hue, 0.55, 1.0),
+    )
 }
 
 fn hsv_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {

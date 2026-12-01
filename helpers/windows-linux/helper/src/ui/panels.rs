@@ -84,6 +84,26 @@ fn x11_windows_available() -> bool {
     lib_loads && x11rb::rust_connection::RustConnection::connect(None).is_ok()
 }
 
+/// egui's bundled fonts have no CJK glyphs, so app names in Chinese would show as boxes.
+/// Pull in a system face when one is available (DengXian, then SimHei).
+fn install_fonts(ctx: &egui::Context) {
+    let candidates = [
+        "C:\\Windows\\Fonts\\Deng.ttf",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+    ];
+    for path in candidates {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("cjk".to_owned());
+        }
+        ctx.set_fonts(fonts);
+        return;
+    }
+}
+
 static DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn first_frame() {
@@ -284,7 +304,8 @@ pub fn run_approval(json: &str) -> eframe::Result<()> {
     eframe::run_native(
         &title,
         base_options(size, &title, true),
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
             Ok(Box::new(Approval {
                 req,
                 palette: Palette::current(),
@@ -485,6 +506,7 @@ pub fn run_overlay() -> eframe::Result<()> {
             o
         },
         Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
             Ok(Box::new(Overlay {
                 text: String::new(),
                 stopped: false,
@@ -943,14 +965,17 @@ fn glow_tint(t: f32, pulse: f32, stopped: bool, dark: bool) -> Color32 {
         return Color32::from_rgba_unmultiplied(r, g, b, (0.22 * 255.0) as u8);
     }
     let tau = std::f32::consts::TAU;
-    let (hue, sat, base, kick) = if dark {
-        // Dark desktop: the halo is emitted light, so it can be bright but stays airy.
-        (0.55 + 0.10 * (t * tau / 24.0).sin(), 0.72, 0.20 + 0.03 * (t * tau / 7.0).sin(), 0.58)
+    // Idle breathing: a slow swell about every 4.6 s, deep enough to read at a glance.
+    let breath = 0.5 + 0.5 * (t * tau / 4.6).sin();
+    let (hue, sat, lo, hi) = if dark {
+        // Dark desktop: emitted light in violet-blue, breathing wide.
+        (0.595 + 0.045 * (t * tau / 16.0).sin(), 0.86, 0.10, 0.40)
     } else {
-        // Light desktop: the halo is a coloured shadow, so it needs saturation to read.
-        (0.60 + 0.10 * (t * tau / 20.0).sin(), 0.92, 0.16 + 0.03 * (t * tau / 7.0).sin(), 0.52)
+        // Light desktop: a coloured shadow in teal, lower and softer.
+        (0.500 + 0.040 * (t * tau / 14.0).sin(), 0.78, 0.07, 0.28)
     };
-    let strength = (base + kick * pulse).min(0.85);
+    let idle = lo + (hi - lo) * breath;
+    let strength = (idle + 0.60 * pulse).min(0.92);
     let (r, g, b) = hsv_rgb(hue, sat, 1.0);
     Color32::from_rgba_unmultiplied(r, g, b, (strength * 255.0) as u8)
 }
@@ -1118,7 +1143,8 @@ pub fn run_preview() -> eframe::Result<()> {
     eframe::run_native(
         "Computer Use Turbo live preview",
         base_options([PREVIEW_W, 200.0], "Computer Use Turbo live preview", false),
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
             Ok(Box::new(Preview {
                 texture: None,
                 aspect: 16.0 / 10.0,

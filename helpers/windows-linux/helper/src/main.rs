@@ -39,6 +39,14 @@ fn main() {
             std::process::exit(linux::share_screen_once(paths.screen_shares()));
         }
         Some("--ui") => {
+            // The helper's windows draw themselves: be per-monitor DPI aware before the
+            // first window exists, so the capsule is crisp on scaled desktops and the
+            // frosted backdrop is captured at the same scale it is drawn at.
+            #[cfg(windows)]
+            unsafe {
+                use ::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
             let code = ui::run(args.get(2).map(String::as_str).unwrap_or(""), args.get(3).map(String::as_str));
             std::process::exit(code);
         }

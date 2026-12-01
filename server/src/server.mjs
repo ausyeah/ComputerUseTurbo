@@ -1199,6 +1199,9 @@ export async function main({ env = process.env } = {}) {
   process.on('unhandledRejection', (reason) => logger.error('unhandled rejection:', reason));
 
   await server.connect(transport);
+  // Warm the helper while the agent is still starting: the first tool call then finds a
+  // running helper instead of paying the cold start (about 1.4 s on Windows).
+  if (launch) void client.connect().catch(() => {});
   logger.info(
     `${SERVER_NAME} ${SERVER_VERSION} ready; session ${sessionId}; helper ${socketPath}; ` +
       `host ${host.hostAppPath ?? (host.hostPid ? `pid ${host.hostPid}` : 'unknown')}` +

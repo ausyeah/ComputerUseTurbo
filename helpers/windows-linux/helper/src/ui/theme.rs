@@ -71,6 +71,13 @@ impl Palette {
 /// Whether the system uses a dark appearance.
 #[cfg(windows)]
 pub fn system_dark() -> bool {
+    // CUT_THEME=dark|light: force one appearance (testing, and overriding a wrong
+    // registry value on locked-down machines). Unset keeps following Windows.
+    match std::env::var("CUT_THEME").ok().as_deref() {
+        Some("dark") => return true,
+        Some("light") => return false,
+        _ => {}
+    }
     use windows::core::w;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let mut value: u32 = 1;

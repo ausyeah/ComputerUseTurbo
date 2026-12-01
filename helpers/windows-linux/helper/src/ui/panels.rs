@@ -107,7 +107,12 @@ fn install_fonts(ctx: &egui::Context) {
 static DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn first_frame() {
-    DRAWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    if !DRAWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        // Tell the helper the window is really up; it restarts one that never draws.
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "drawn");
+        let _ = out.flush();
+    }
 }
 
 /// Whether the window has drawn its first frame (the watchdog in `ui::run` waits for it).
@@ -339,6 +344,9 @@ struct Overlay {
     theme_checked: Instant,
     started: Instant,
     pulse_at: Option<Instant>,
+    /// The frosted backdrop is re-grabbed a few times a second, not every frame: it costs a
+    /// screen read-back and a blur, and the screen behind a status capsule rarely moves.
+    glass_at: Instant,
     excluded: bool,
     /// CUT_UI_CAPTURE_AFTER has already been applied.
     capture_opened: bool,
@@ -400,14 +408,17 @@ impl eframe::App for Overlay {
         }
         place(ctx, &mut self.placed, |m| pos2(((m.x - OVERLAY_SIZE[0]) / 2.0).max(0.0), OVERLAY_Y));
         if self.visible {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            // 30 fps only while a pulse plays out; the idle breath reads fine at 20.
+            let pulsing = self.pulse_at.is_some_and(|p| p.elapsed() < Duration::from_millis(1200));
+            ctx.request_repaint_after(Duration::from_millis(if pulsing { 33 } else { 50 }));
         }
         if self.theme_checked.elapsed() > Duration::from_secs(2) {
             self.theme_checked = Instant::now();
             self.dark = system_dark();
         }
         #[cfg(windows)]
-        if self.visible && !glass_off() && !glass_frozen(self.started) {
+        if self.visible && !glass_off() && !glass_frozen(self.started) && self.glass_at.elapsed() >= Duration::from_millis(160) {
+            self.glass_at = Instant::now();
             self.refresh_glass(ctx, frame);
         }
         let t = self.started.elapsed().as_secs_f32();
@@ -522,6 +533,7 @@ pub fn run_overlay() -> eframe::Result<()> {
                 theme_checked: Instant::now(),
                 started: Instant::now(),
                 pulse_at: None,
+                glass_at: Instant::now() - Duration::from_secs(1),
                 excluded: false,
                 capture_opened: std::env::var_os("CUT_UI_CAPTURE").is_some(),
             }))

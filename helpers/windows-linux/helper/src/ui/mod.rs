@@ -11,6 +11,8 @@ mod native;
 pub const NO_GRAPHICS: i32 = 3;
 /// How long a window may take to draw its first frame.
 const FIRST_FRAME_WITHIN: Duration = Duration::from_secs(8);
+/// How long the helper waits for a new window to report its first frame before replacing it.
+const FIRST_FRAME_GRACE: Duration = Duration::from_millis(4000);
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -101,6 +103,9 @@ pub fn run(mode: &str, arg: Option<&str>) -> i32 {
 struct Proc {
     child: Child,
     lines: SyncSender<String>,
+    /// The window printed "drawn": its first frame is on screen.
+    drawn: Arc<std::sync::atomic::AtomicBool>,
+    started: std::time::Instant,
 }
 
 fn writer(mut stdin: ChildStdin) -> SyncSender<String> {
@@ -143,21 +148,41 @@ impl ChildUi {
             .ok()?;
         let stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
-        if watch_stop {
-            let on_stop = self.on_stop.clone();
+        let drawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let drawn = drawn.clone();
+            let on_stop = watch_stop.then(|| self.on_stop.clone());
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if line.trim() == "stop" {
-                        on_stop();
+                    match line.trim() {
+                        "drawn" => drawn.store(true, std::sync::atomic::Ordering::SeqCst),
+                        "stop" => {
+                            if let Some(on_stop) = &on_stop {
+                                on_stop();
+                            }
+                        }
+                        _ => {}
                     }
                 }
             });
         }
-        Some(Proc { child, lines: writer(stdin) })
+        Some(Proc { child, lines: writer(stdin), drawn, started: std::time::Instant::now() })
     }
 
     fn send(&self, slot: &Mutex<Option<Proc>>, mode: &str, watch: bool, line: String, create: bool) {
         let mut guard = slot.lock().unwrap();
+        // A window that never reported a first frame is wedged in graphics start-up (seen
+        // now and then right after the helper restarts). Replace it here, so the call that
+        // needs the window gets a working one instead of a process spinning on nothing.
+        let wedged = guard.as_ref().is_some_and(|p| {
+            create && !p.drawn.load(std::sync::atomic::Ordering::SeqCst) && p.started.elapsed() > FIRST_FRAME_GRACE
+        });
+        if wedged {
+            if let Some(mut p) = guard.take() {
+                let _ = p.child.kill();
+            }
+            log::error(format!("ui: the {mode} window never drew; starting it again"));
+        }
         let exited = guard.as_mut().and_then(|p| p.child.try_wait().ok().flatten());
         if exited.is_some_and(|s| s.code() == Some(NO_GRAPHICS)) && !self.no_graphics.swap(true, std::sync::atomic::Ordering::SeqCst) {
             log::error(format!("ui: the {mode} window cannot draw here (no usable graphics); helper windows stay off for this run"));

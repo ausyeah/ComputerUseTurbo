@@ -173,14 +173,53 @@ fn exclude_from_capture(frame: &eframe::Frame) {
     }
 }
 
-fn place(ctx: &egui::Context, placed: &mut bool, f: impl Fn(egui::Vec2) -> egui::Pos2) {
-    if *placed {
-        return;
-    }
+/// Keep a helper window in a place derived from the monitor it is on. Re-placing when
+/// the monitor size changes matters on a rotating display: the window keeps its old
+/// coordinates otherwise and ends up hanging off the new, narrower screen edge.
+fn place(ctx: &egui::Context, placed: &mut Option<egui::Vec2>, f: impl Fn(egui::Vec2) -> egui::Pos2) {
     if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
-        if m.x > 0.0 {
+        if m.x > 0.0 && *placed != Some(m) {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(f(m)));
-            *placed = true;
+            *placed = Some(m);
+        }
+    }
+}
+
+/// Glue the status capsule to the top centre of the monitor it currently sits on.
+///
+/// egui's viewport info is a snapshot that only refreshes with window events, and the old
+/// one-shot placement froze the window at the coordinates of whatever orientation was
+/// current when it first appeared. On a pivoted display (portrait) that leaves the capsule
+/// at the right edge, half off-screen. Ask Windows for the live monitor geometry and the
+/// live window rect every frame instead: rotation, resolution changes and monitor hot-plug
+/// all collapse into "the desired rect differs from the actual one", which is one cheap
+/// comparison and no window message to miss.
+#[cfg(windows)]
+fn pin_to_monitor(ctx: &egui::Context, frame: &eframe::Frame) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+    let Some(hwnd) = window_hwnd(frame) else { return };
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+        let width = rect.right - rect.left;
+        // rcWork leaves out a taskbar docked to a side; centre on the usable desktop.
+        let work = info.rcWork;
+        let x = work.left + ((work.right - work.left - width) / 2).max(0);
+        let y = work.top + (OVERLAY_Y * ctx.pixels_per_point()).round() as i32;
+        if (rect.left, rect.top) != (x, y) {
+            let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 }
@@ -191,7 +230,8 @@ struct Approval {
     req: Value,
     palette: Palette,
     shown: Instant,
-    placed: bool,
+    /// The monitor size this window was last placed for.
+    placed: Option<egui::Vec2>,
     focus_set: bool,
     done: bool,
     size: [f32; 2],
@@ -315,7 +355,7 @@ pub fn run_approval(json: &str) -> eframe::Result<()> {
                 req,
                 palette: Palette::current(),
                 shown: Instant::now(),
-                placed: false,
+                placed: None,
                 focus_set: false,
                 done: false,
                 size,
@@ -331,7 +371,10 @@ struct Overlay {
     text: String,
     stopped: bool,
     visible: bool,
-    placed: bool,
+    /// The monitor size this window was last placed for (non-Windows path; Windows
+    /// re-pins against the live monitor rect every frame).
+    #[cfg_attr(windows, allow(dead_code))]
+    placed: Option<egui::Vec2>,
     palette: Palette,
     /// The soft halo around the capsule, built from an SDF mask (white RGB, alpha = falloff)
     /// so it is tinted per frame without re-uploading anything.
@@ -407,6 +450,11 @@ impl eframe::App for Overlay {
                 _ => {}
             }
         }
+        // On Windows ask for the live monitor rect rather than egui's cached one: a rotating
+        // display is exactly where the cache goes stale.
+        #[cfg(windows)]
+        pin_to_monitor(ctx, frame);
+        #[cfg(not(windows))]
         place(ctx, &mut self.placed, |m| pos2(((m.x - OVERLAY_SIZE[0]) / 2.0).max(0.0), OVERLAY_Y));
         if self.visible {
             // 30 fps only while a pulse plays out; the idle breath reads fine at 20.
@@ -526,7 +574,7 @@ pub fn run_overlay() -> eframe::Result<()> {
                 text: String::new(),
                 stopped: false,
                 visible: true,
-                placed: false,
+                placed: None,
                 // The pane is white glass in both appearances, so its content keeps the
                 // light treatment (dark text); only the halo follows the system theme.
                 palette: Palette::for_mode(false),

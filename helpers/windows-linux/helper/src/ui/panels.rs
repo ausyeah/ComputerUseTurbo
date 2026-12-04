@@ -477,20 +477,6 @@ impl eframe::App for Overlay {
             self.pulse_at.map(|p| (-p.elapsed().as_secs_f32() / 0.65).exp()).unwrap_or(0.0)
         };
         let p = self.palette.clone();
-        // Only the Stop capsule takes the mouse; the glass and the halo click through.
-        #[cfg(windows)]
-        {
-            let s = ctx.pixels_per_point();
-            let center = pos2(OVERLAY_SIZE[0] * 0.5, OVERLAY_SIZE[1] * 0.5);
-            let pill_right = center.x + PILL_W * 0.5;
-            let (x0, y0) = (pill_right - 6.0 - 88.0, center.y - 11.0);
-            hit_test::set_hit([
-                ((x0) * s).round() as i32,
-                ((y0) * s).round() as i32,
-                ((x0 + 88.0) * s).round() as i32,
-                ((y0 + 22.0) * s).round() as i32,
-            ]);
-        }
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
@@ -523,7 +509,10 @@ impl eframe::App for Overlay {
                     ui.painter().rect_filled(pill, rounding, glass_tint(self.dark));
                     // A dark hairline keeps a white pane visible on a white page; the bright
                     // rim on top gives it the curved-glass highlight.
-                    ui.painter().rect_stroke(pill, rounding, Stroke::new(1.0_f32, Color32::from_black_alpha(10)));
+                    // 10 was invisible against a white page, which made the Stop button look
+                    // like it floated outside the capsule; 24 keeps it a hairline and makes
+                    // the capsule's real extent readable on white.
+                    ui.painter().rect_stroke(pill, rounding, Stroke::new(1.0_f32, Color32::from_black_alpha(24)));
                     ui.painter().add(egui::Shape::mesh(glass_sheen(pill)));
                     ui.painter().add(egui::Shape::mesh(glass_rim(pill, rim_light)));
                 }
@@ -546,6 +535,18 @@ impl eframe::App for Overlay {
                     pos2(pill.right() - 6.0 - 88.0, pill.center().y - 11.0),
                     vec2(88.0, 22.0),
                 );
+                // The clickable Stop is exactly the drawn button: one rect, so a layout
+                // change can never leave the hit area behind the visual one.
+                #[cfg(windows)]
+                {
+                    let s = ctx.pixels_per_point();
+                    hit_test::set_hit([
+                        (stop_rect.left() * s).round() as i32,
+                        (stop_rect.top() * s).round() as i32,
+                        (stop_rect.right() * s).round() as i32,
+                        (stop_rect.bottom() * s).round() as i32,
+                    ]);
+                }
                 let label = if wayland_session() { "■ Stop" } else { "■ Stop  esc" };
                 let stop = egui::Button::new(RichText::new(label).size(11.0).color(p.stop_text))
                     .fill(p.stop_fill)
@@ -1110,8 +1111,21 @@ mod hit_test {
     static ORIG: AtomicIsize = AtomicIsize::new(0);
     static PILL: Mutex<[i32; 4]> = Mutex::new([0, 0, 0, 0]);
 
+    /// CUT_UI_TRACE=1: log the hit rect and every hit test on stderr, for diagnosing
+    /// "the Stop is there but the click goes through" reports.
+    fn trace() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("CUT_UI_TRACE").is_some())
+    }
+
     pub fn set_hit(ltrb: [i32; 4]) {
-        *PILL.lock().unwrap() = ltrb;
+        let mut cur = PILL.lock().unwrap();
+        if *cur != ltrb {
+            if trace() {
+                eprintln!("hit rect {:?}", ltrb);
+            }
+            *cur = ltrb;
+        }
     }
 
     pub fn install(hwnd: HWND) {
@@ -1132,9 +1146,22 @@ mod hit_test {
                 x: (lp.0 & 0xFFFF) as u16 as i16 as i32,
                 y: ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
             };
+            if trace() {
+                eprintln!("raw screen={},{}", pt.x, pt.y);
+            }
             let _ = ScreenToClient(hwnd, &mut pt);
             let r = *PILL.lock().unwrap();
             let inside = pt.x >= r[0] && pt.y >= r[1] && pt.x < r[2] && pt.y < r[3];
+            if trace() {
+                let mut wr = windows::Win32::Foundation::RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
+                let mut org = POINT { x: 0, y: 0 };
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut org);
+                eprintln!(
+                    "nchittest client={},{} rect={:?} inside={} win=[{},{},{},{}] clientorigin={},{}",
+                    pt.x, pt.y, r, inside, wr.left, wr.top, wr.right, wr.bottom, org.x, org.y
+                );
+            }
             if !inside {
                 return LRESULT(HTTRANSPARENT as isize);
             }

@@ -10,9 +10,13 @@ use turbo_core::keys::{Chord, Key, Named};
 use turbo_core::platform::{ActCtx, ActTarget, PStep};
 use turbo_core::steps::{paste_plain, Button, Caret, Direction};
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SendMessageW, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetCursorPos, PostMessageW, SendMessageW, SetCursorPos, WindowFromPoint, BM_CLICK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE,
+};
 
 use super::uia::El;
 use super::Native;
@@ -186,6 +190,101 @@ fn mouse_click(ctx: &ActCtx, at: (f64, f64), button: Button, times: u8) -> Turbo
     Ok(format!("Clicked at screen point ({}, {}).", at.0 as i64, at.1 as i64))
 }
 
+/// What a pattern action promises to change, so "the call returned S_OK" can be checked
+/// against a state the app actually exposes. A UIA pattern that silently does nothing is
+/// the most common way an action "succeeds" without the app noticing (Cua calls this the
+/// verification step of its action ladder; this is the cheap half of it).
+#[derive(Clone, Copy)]
+enum Expect {
+    Toggle(bool),
+    Expanded(bool),
+    Selected,
+    RangeChanged(f64),
+}
+
+/// Check the promised state after a short settle. None = the element does not expose it,
+/// so there is nothing to verify and the action is taken at its word.
+fn verified(el: &El, expect: Option<Expect>) -> Option<bool> {
+    let expect = expect?;
+    sleep(45);
+    match expect {
+        Expect::Toggle(want) => el.toggle_state().map(|now| now == want),
+        // Expanding can end "partially expanded"; both count as open.
+        Expect::Expanded(want) => el.expand_state().map(|now| if want { now == 1 || now == 2 } else { now == 0 }),
+        Expect::Selected => el.is_selected().map(|now| now),
+        Expect::RangeChanged(before) => el.range_value().map(|now| now != before),
+    }
+}
+
+/// The accessibility rung: invoke / toggle / select / expand, in the same order a real
+/// click would hit them. Returns the verb and the state to verify afterwards.
+fn pattern_press(el: &El) -> Option<(&'static str, Option<Expect>)> {
+    if el.invoke() {
+        // Invoke on a tab or list item usually also selects it; verify only when the
+        // element exposes a selection state.
+        return Some(("Pressed", el.is_selected().map(|_| Expect::Selected)));
+    }
+    if let Some(before) = el.toggle_state() {
+        if el.toggle() {
+            return Some(("Toggled", Some(Expect::Toggle(!before))));
+        }
+    }
+    if let Some(selected) = el.is_selected() {
+        if el.select() {
+            // A click on an already selected item keeps it selected; nothing to verify.
+            return Some(("Selected", (!selected).then_some(Expect::Selected)));
+        }
+    }
+    if let Some(open) = el.expanded() {
+        if el.expand(!open) {
+            return Some((if open { "Collapsed" } else { "Expanded" }, Some(Expect::Expanded(!open))));
+        }
+    }
+    None
+}
+
+/// The middle rung: a classic Win32 control takes the mouse messages its window procedure
+/// expects, so the click lands without raising the window or moving the real pointer. Only
+/// classes whose messages are exactly what a real click sends; everything else falls
+/// through to the foreground click.
+fn background_click(el: &El) -> Option<&'static str> {
+    let (x, y) = el.center()?;
+    let point = POINT { x: x as i32, y: y as i32 };
+    let hwnd = unsafe { WindowFromPoint(point) };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return None;
+    }
+    let class = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+    if class == "button" {
+        // Posted BM_CLICK is a real click for a button: same notification to its parent.
+        let _ = unsafe { PostMessageW(hwnd, BM_CLICK, WPARAM(0), LPARAM(0)) };
+        return Some("a background button press");
+    }
+    if !matches!(
+        class.as_str(),
+        "systreeview32" | "syslistview32" | "listbox" | "systabcontrol32" | "toolbarwindow32" | "msctls_trackbar32" | "msctls_updown32"
+    ) {
+        return None;
+    }
+    let mut client = point;
+    if !unsafe { ScreenToClient(hwnd, &mut client).as_bool() } {
+        return None;
+    }
+    let lp = LPARAM((((client.y as i16 as u16 as u32) << 16) | (client.x as i16 as u16 as u32)) as isize);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
+        let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), lp);
+        sleep(12);
+        let _ = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), lp);
+    }
+    Some("posted window messages")
+}
+
 fn is_edit_control(class: &str) -> bool {
     let c = class.to_lowercase();
     c == "edit" || c.starts_with("richedit")
@@ -213,6 +312,18 @@ fn write_text(native: &Native, ctx: &ActCtx, text: &str, el: Option<El>) -> Turb
     let target = el.clone().or_else(|| native.uia.focused().filter(|f| f.pid() == Some(ctx.pid)));
     if let Some(t) = &target {
         if is_edit_control(&t.class()) && replace_sel(t, text) {
+            // Read the field back: a read-only control, a mask, or a caret in a stale spot
+            // otherwise turns a type that landed nowhere into a reported success.
+            sleep(30);
+            let probe: String = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(40).collect();
+            if let (false, Some(now)) = (probe.is_empty(), t.value()) {
+                if !now.contains(&probe) {
+                    return Ok(format!(
+                        "Typed {total} character(s) into the background field, but it now reads \"{}\" — the text did not land where expected; observe_app and check.",
+                        turbo_core::protocol::clean(&now, 60)
+                    ));
+                }
+            }
             return Ok(format!("Typed {total} character(s) (inserted in the background)."));
         }
         if el.is_some() && !text.contains(['\n', '\t']) && t.value_writable() && t.value().unwrap_or_default().is_empty() && t.set_value(text) {
@@ -240,21 +351,22 @@ pub fn act(native: &Native, ctx: &ActCtx, step: PStep<El>) -> TurboResult<Option
         PStep::Click { target, button, times } => match target {
             ActTarget::Element { index, el } => {
                 if button == Button::Left && times == 1 && !ctx.self_drawn {
-                    if el.invoke() {
-                        return Ok(Some(format!("Pressed #{index} with its accessibility action.")));
+                    // Rung 1: the element's own accessibility action.
+                    if let Some((verb, expect)) = pattern_press(&el) {
+                        return Ok(Some(match verified(&el, expect) {
+                            Some(false) => format!(
+                                "{verb} #{index} with its accessibility action, but its state did not change \
+                                 (the app may have ignored the pattern). If nothing happened, click it with x/y or observe again."
+                            ),
+                            _ => format!("{verb} #{index} with its accessibility action."),
+                        }));
                     }
-                    if el.toggle() {
-                        return Ok(Some(format!("Toggled #{index}.")));
-                    }
-                    if el.select() {
-                        return Ok(Some(format!("Selected #{index}.")));
-                    }
-                    if let Some(open) = el.expanded() {
-                        if el.expand(!open) {
-                            return Ok(Some(format!("{} #{index}.", if open { "Collapsed" } else { "Expanded" })));
-                        }
+                    // Rung 2: a classic control takes the messages a real click sends.
+                    if let Some(how) = background_click(&el) {
+                        return Ok(Some(format!("Clicked #{index} with {how}; the app was not raised.")));
                     }
                 }
+                // Rung 3: the real pointer, with the app briefly in front.
                 el.scroll_into_view();
                 let at = el.center().ok_or_else(|| TurboError::action(format!("Element #{index} has no on-screen position; scroll it into view or observe again.")))?;
                 mouse_click(ctx, at, button, times)?
@@ -269,10 +381,30 @@ pub fn act(native: &Native, ctx: &ActCtx, step: PStep<El>) -> TurboResult<Option
                 Direction::Right => (false, true),
             };
             let n = pages.ceil().max(1.0) as u32;
+            let before = match &target {
+                ActTarget::Element { el, .. } => el.scroll_percent(),
+                _ => None,
+            };
             let at = match &target {
                 ActTarget::Element { el, .. } => {
                     if el.scroll(vertical, forward, n) {
-                        return Ok(Some(format!("Scrolled {} {pages} page(s) through accessibility.", format!("{direction:?}").to_lowercase())));
+                        // The pattern can say yes and still not move: the view is at an
+                        // end, or the provider ignores it. Say which, so the model does not
+                        // repeat a scroll that cannot work.
+                        sleep(50);
+                        let moved = match (before, el.scroll_percent()) {
+                            (Some((bv, bh)), Some((av, ah))) if bv >= 0.0 && bh >= 0.0 => {
+                                let (b, a) = if vertical { (bv, av) } else { (bh, ah) };
+                                (a - b).abs() > 0.5
+                            }
+                            _ => true,
+                        };
+                        let dir = format!("{direction:?}").to_lowercase();
+                        return Ok(Some(if moved {
+                            format!("Scrolled {dir} {pages} page(s) through accessibility.")
+                        } else {
+                            format!("Scrolled {dir} {pages} page(s) through accessibility, but the view did not move (already at the end?).")
+                        }));
                     }
                     el.center()
                 }
@@ -355,9 +487,16 @@ pub fn act(native: &Native, ctx: &ActCtx, step: PStep<El>) -> TurboResult<Option
             if !ok {
                 return Err(TurboError::action("Setting the value failed."));
             }
-            sleep(150);
-            let now = el.value().unwrap_or_default();
-            if el.value_writable() && now.trim() != value.trim() {
+            // Some apps apply a value asynchronously: read it back once more before
+            // claiming success or failure.
+            let writable = el.value_writable();
+            sleep(120);
+            let mut now = el.value().unwrap_or_default();
+            if writable && now.trim() != value.trim() {
+                sleep(250);
+                now = el.value().unwrap_or_default();
+            }
+            if writable && now.trim() != value.trim() {
                 format!("The value was set, but the element now reads \"{}\" (the app may have reverted or reformatted it).", turbo_core::protocol::clean(&now, 80))
             } else {
                 return Ok(None);
@@ -389,24 +528,38 @@ pub fn act(native: &Native, ctx: &ActCtx, step: PStep<El>) -> TurboResult<Option
         }
         PStep::InvokeAction { el, name } => {
             let want: String = name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-            let ok = match want.as_str() {
-                "press" | "invoke" => el.invoke(),
-                "toggle" => el.toggle(),
-                "expand" => el.expand(true),
-                "collapse" => el.expand(false),
-                "select" => el.select(),
-                "scrollup" => el.scroll(true, false, 1),
-                "scrolldown" => el.scroll(true, true, 1),
-                "increment" => el.step_range(true),
-                "decrement" => el.step_range(false),
+            let (ok, expect) = match want.as_str() {
+                "press" | "invoke" => (el.invoke(), None),
+                "toggle" => {
+                    let before = el.toggle_state();
+                    (el.toggle(), before.map(|b| Expect::Toggle(!b)))
+                }
+                "expand" => (el.expand(true), Some(Expect::Expanded(true))),
+                "collapse" => (el.expand(false), Some(Expect::Expanded(false))),
+                "select" => (el.select(), Some(Expect::Selected)),
+                "scrollup" => (el.scroll(true, false, 1), None),
+                "scrolldown" => (el.scroll(true, true, 1), None),
+                "increment" => {
+                    let before = el.range_value();
+                    (el.step_range(true), before.map(Expect::RangeChanged))
+                }
+                "decrement" => {
+                    let before = el.range_value();
+                    (el.step_range(false), before.map(Expect::RangeChanged))
+                }
                 "raise" => {
                     (ctx.borrow_front)("switching to that window")?;
-                    true
+                    (true, None)
                 }
                 _ => return Err(TurboError::new(ErrorCode::NotSupported, format!("Action \"{}\" is not available on this element.", turbo_core::protocol::clean(&name, 60)))),
             };
             if !ok {
                 return Err(TurboError::action(format!("Performing {name} failed.")));
+            }
+            if verified(&el, expect) == Some(false) {
+                return Ok(Some(format!(
+                    "{name} reported success, but the element's state did not change; if nothing happened, click it with x/y or observe again."
+                )));
             }
             return Ok(None);
         }

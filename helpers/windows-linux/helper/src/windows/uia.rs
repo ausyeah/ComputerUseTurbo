@@ -375,6 +375,20 @@ impl El {
     pub fn select(&self) -> bool {
         self.pattern::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_some_and(|p| unsafe { p.Select().is_ok() })
     }
+    pub fn is_selected(&self) -> Option<bool> {
+        self.pattern::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            .and_then(|p| unsafe { p.CurrentIsSelected().ok() })
+            .map(|b| b.as_bool())
+    }
+    /// Raw expand/collapse state: 0 collapsed, 1 expanded, 2 partially expanded, 3 leaf.
+    pub fn expand_state(&self) -> Option<i32> {
+        self.pattern::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            .and_then(|p| unsafe { p.CurrentExpandCollapseState().ok() })
+            .map(|s| s.0)
+    }
+    pub fn range_value(&self) -> Option<f64> {
+        self.pattern::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).and_then(|p| unsafe { p.CurrentValue().ok() })
+    }
     pub fn expand(&self, open: bool) -> bool {
         self.pattern::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
             .is_some_and(|p| unsafe { if open { p.Expand().is_ok() } else { p.Collapse().is_ok() } })
@@ -413,6 +427,15 @@ impl El {
             }
         }
         true
+    }
+    /// Current scroll position as percentages (vertical, horizontal); -1 = not scrollable.
+    pub fn scroll_percent(&self) -> Option<(f64, f64)> {
+        let p = self.pattern::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)?;
+        unsafe {
+            let v = p.CurrentVerticalScrollPercent().ok()?;
+            let h = p.CurrentHorizontalScrollPercent().ok()?;
+            Some((v, h))
+        }
     }
     pub fn scroll_into_view(&self) {
         if let Some(p) = self.pattern::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) {

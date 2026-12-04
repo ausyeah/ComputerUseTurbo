@@ -133,6 +133,10 @@ const BASE_SCHEMAS = {
       .boolean()
       .optional()
       .describe('true = return the full tree instead of changes since the previous observe_app.'),
+    screenshot: z
+      .boolean()
+      .optional()
+      .describe('false = skip the screenshot and return the tree only (faster, fewer tokens; use when re-indexing and the image is not needed).'),
   }),
   click_at: z.strictObject({
     app: appField,
@@ -663,8 +667,8 @@ export function createMcpServer({
     return client.request(requestType, payload, { signal, session, deadlineMs });
   };
   /** observe_app (also the end of run_steps): text + screenshot content. */
-  const observe = async (app, fullTree, signal) => {
-    const result = await request('observeApp', { app, fullTree, includeScreenshot: true }, signal);
+  const observe = async (app, fullTree, screenshot, signal) => {
+    const result = await request('observeApp', { app, fullTree, includeScreenshot: screenshot !== false }, signal);
     // The helper's text starts with the app, window and screenshot lines.
     let text = typeof result?.text === 'string' ? result.text : '';
     const content = [];
@@ -730,7 +734,7 @@ export function createMcpServer({
       // Not read-only: it may launch the app and show the password-manager card.
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    (args, signal) => observe(args.app, args.full_tree ?? false, signal),
+    (args, signal) => observe(args.app, args.full_tree ?? false, args.screenshot ?? true, signal),
   );
 
   tool(
@@ -940,7 +944,7 @@ export function createMcpServer({
       }
       let observed;
       try {
-        observed = await observe(args.app, false, signal);
+        observed = await observe(args.app, false, true, signal);
       } catch (err) {
         return {
           content: [{ type: 'text', text: `${report}\n\n(Observation afterwards failed: ${toHelperError(err).toToolText()})` }],
@@ -1115,7 +1119,7 @@ export function createMcpServer({
       const report = lines.join('\n');
       if (args.observe_after === false) return textResult(report);
       try {
-        const observed = await observe(args.app, false, signal);
+        const observed = await observe(args.app, false, true, signal);
         observed.content[0] = { type: 'text', text: `${report}\n\n${observed.content[0].text}` };
         return observed;
       } catch (err) {

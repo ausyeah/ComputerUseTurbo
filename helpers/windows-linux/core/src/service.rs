@@ -586,8 +586,13 @@ impl<P: Platform> Service<P> {
             window_json = json!({"x": f.x as i64, "y": f.y as i64, "width": f.w as i64, "height": f.h as i64});
             let g = image_util::fit(f.w, f.h);
             state.geometry = Some(g);
+            // The caller can ask for the tree only (a re-index after a known change): keep
+            // the geometry so x/y keep the same meaning, skip the capture and its image.
+            let want_screenshot = env.payload.get("includeScreenshot").and_then(Value::as_bool).unwrap_or(true);
             let mut captured = false;
-            if self.platform.permissions().screen {
+            if !want_screenshot {
+                // Nothing to do: the header below says the screenshot was skipped.
+            } else if self.platform.permissions().screen {
                 if let Some(img) = self.platform.capture(w) {
                     let name = format!("{:x}{:x}", protocol::now_ms(), std::process::id());
                     match image_util::save(&img, &g, &self.paths.shots, &name) {
@@ -613,7 +618,9 @@ impl<P: Platform> Service<P> {
             } else {
                 notes.push("Note: screen capture is not allowed, so no screenshot was captured; element and coordinate actions still work.".into());
             }
-            header.push(if g.scale < 1.0 {
+            header.push(if !want_screenshot {
+                format!("Screenshot: skipped (includeScreenshot=false); x/y arguments are pixels of a {}x{} screenshot of the window", g.width, g.height)
+            } else if g.scale < 1.0 {
                 format!("Screenshot: {}x{} px, scale {} (downscaled; x/y arguments are pixels in this screenshot, screen point = window origin + pixel / scale)", g.width, g.height, fmt_scale(g.scale))
             } else if captured {
                 format!("Screenshot: {}x{} px, scale 1 (x/y arguments are pixels in this screenshot = window pixels)", g.width, g.height)

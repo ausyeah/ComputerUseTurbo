@@ -43,6 +43,9 @@ fn next_line() -> Option<String> {
 
 static LINES: std::sync::OnceLock<std::sync::Mutex<Receiver<String>>> = std::sync::OnceLock::new();
 
+/// Wakes the overlay as soon as a state line arrives, so an idle capsule never polls.
+static REPAINT: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
 /// Start reading stdin now, before any window exists: the helper must never wait on a
 /// window that has not drawn yet (hidden windows may never draw).
 pub fn start_reading_stdin() {
@@ -57,6 +60,9 @@ fn spawn_stdin_reader() -> Receiver<String> {
                 Ok(l) => {
                     if tx.send(l).is_err() {
                         break;
+                    }
+                    if let Some(ctx) = REPAINT.get() {
+                        ctx.request_repaint();
                     }
                 }
                 Err(_) => break,
@@ -376,33 +382,20 @@ struct Overlay {
     #[cfg_attr(windows, allow(dead_code))]
     placed: Option<egui::Vec2>,
     palette: Palette,
-    /// The soft halo around the capsule, built from an SDF mask (white RGB, alpha = falloff)
-    /// so it is tinted per frame without re-uploading anything.
-    glow_core: egui::TextureHandle,
-    glow_bloom: egui::TextureHandle,
-    /// The frosted backdrop under the capsule: the screen behind it, blurred by hand.
-    glass: Option<egui::TextureHandle>,
-    glass_seen: Vec<Color32>,
     /// Follow the system appearance, re-checked while the window lives.
     dark: bool,
     theme_checked: Instant,
-    started: Instant,
-    pulse_at: Option<Instant>,
-    /// The frosted backdrop is re-grabbed a few times a second, not every frame: it costs a
-    /// screen read-back and a blur, and the screen behind a status capsule rarely moves.
-    glass_at: Instant,
     excluded: bool,
-    /// CUT_UI_CAPTURE_AFTER has already been applied.
-    capture_opened: bool,
 }
 
 /// The visible capsule.
 const PILL_W: f32 = 320.0;
 const PILL_H: f32 = 34.0;
-/// Room around the capsule for the breathing halo.
-const GLOW: f32 = 38.0;
-const OVERLAY_SIZE: [f32; 2] = [PILL_W + 2.0 * GLOW, PILL_H + 2.0 * GLOW];
-const OVERLAY_Y: f32 = -12.0;
+/// A hairline of room around the capsule for its antialiased edge.
+const MARGIN: f32 = 6.0;
+const OVERLAY_SIZE: [f32; 2] = [PILL_W + 2.0 * MARGIN, PILL_H + 2.0 * MARGIN];
+/// The window top, chosen so the capsule keeps its 26 px gap below the work area.
+const OVERLAY_Y: f32 = 26.0 - MARGIN;
 
 impl eframe::App for Overlay {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -415,24 +408,12 @@ impl eframe::App for Overlay {
             overlay_window(frame);
             self.excluded = true;
         }
-        #[cfg(windows)]
-        if !self.capture_opened {
-            let due = std::env::var("CUT_UI_CAPTURE_AFTER")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .is_some_and(|ms| self.started.elapsed() >= Duration::from_millis(ms));
-            if due {
-                open_capture(frame);
-                self.capture_opened = true;
-            }
-        }
         while let Some(line) = next_line() {
             let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
             match v.get("state").and_then(Value::as_str) {
                 Some("active") => {
                     self.text = texts::overlay_using(v["agent"].as_str().unwrap_or(""), v["app"].as_str().unwrap_or(""));
                     self.stopped = false;
-                    self.pulse_at = Some(Instant::now());
                     if !self.visible {
                         self.visible = true;
                         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -457,75 +438,35 @@ impl eframe::App for Overlay {
         #[cfg(not(windows))]
         place(ctx, &mut self.placed, |m| pos2(((m.x - OVERLAY_SIZE[0]) / 2.0).max(0.0), OVERLAY_Y));
         if self.visible {
-            // 30 fps only while a pulse plays out; the idle breath reads fine at 20.
-            let pulsing = self.pulse_at.is_some_and(|p| p.elapsed() < Duration::from_millis(1200));
-            ctx.request_repaint_after(Duration::from_millis(if pulsing { 33 } else { 50 }));
+            // A still capsule has nothing to animate: wake up only to follow the theme.
+            ctx.request_repaint_after(Duration::from_secs(2));
         }
         if self.theme_checked.elapsed() > Duration::from_secs(2) {
             self.theme_checked = Instant::now();
-            self.dark = system_dark();
+            let dark = system_dark();
+            if dark != self.dark {
+                self.dark = dark;
+                self.palette = Palette::for_mode(dark);
+            }
         }
-        #[cfg(windows)]
-        if self.visible && !glass_off() && !glass_frozen(self.started) && self.glass_at.elapsed() >= Duration::from_millis(160) {
-            self.glass_at = Instant::now();
-            self.refresh_glass(ctx, frame);
-        }
-        let t = self.started.elapsed().as_secs_f32();
-        let pulse = if self.stopped {
-            0.0
-        } else {
-            self.pulse_at.map(|p| (-p.elapsed().as_secs_f32() / 0.65).exp()).unwrap_or(0.0)
-        };
         let p = self.palette.clone();
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let window = ui.max_rect();
                 let pill = egui::Rect::from_center_size(window.center(), vec2(PILL_W, PILL_H));
-                let (core_tint, bloom_tint, rim_light) = glow_palette(t, pulse, self.stopped, self.dark);
-                let full = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                // A soft capsule shadow seats the pane on a light page; on a dark desktop it
-                // would read as a dirty smudge, so it only appears in the light appearance.
-                if !self.dark {
-                    let sh = window.translate(vec2(0.0, 1.5));
-                    ui.painter().image(self.glow_bloom.id(), sh, full, Color32::from_black_alpha(16));
-                }
-                ui.painter().image(self.glow_bloom.id(), window, full, bloom_tint);
-                ui.painter().image(self.glow_core.id(), window, full, core_tint);
                 let rounding = Rounding::same(PILL_H * 0.5);
-                let glass = if glass_off() { None } else { self.glass.as_ref() };
-                let flat = std::env::var_os("CUT_GLASS_FLAT").is_some();
-                if let Some(tex) = glass {
-                    if flat {
-                        ui.painter().image(tex.id(), pill, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    } else {
-                        ui.painter().add(egui::Shape::mesh(glass_mesh(pill, tex.id())));
-                    }
-                }
-                let plain = std::env::var_os("CUT_GLASS_PLAIN").is_some();
-                if !flat && !plain {
-                    // No backdrop to frost (capture unavailable or glass off): the translucent
-                    // tint alone still lets what is underneath show through.
-                    ui.painter().rect_filled(pill, rounding, glass_tint(self.dark));
-                    // A dark hairline keeps a white pane visible on a white page; the bright
-                    // rim on top gives it the curved-glass highlight.
-                    // 10 was invisible against a white page, which made the Stop button look
-                    // like it floated outside the capsule; 24 keeps it a hairline and makes
-                    // the capsule's real extent readable on white.
-                    ui.painter().rect_stroke(pill, rounding, Stroke::new(1.0_f32, Color32::from_black_alpha(24)));
-                    ui.painter().add(egui::Shape::mesh(glass_sheen(pill)));
-                    ui.painter().add(egui::Shape::mesh(glass_rim(pill, rim_light)));
-                }
-                let _ = p.border;
-                let c = pos2(pill.left() + 19.0, pill.center().y);
-                if self.stopped {
-                    ui.painter().circle_filled(c, 4.0, p.dot_stopped);
+                // One opaque pane, no glow: white on a light desktop, black on a dark one,
+                // with a hairline edge so it reads on a same-coloured background.
+                let (fill, edge) = if self.dark {
+                    (Color32::BLACK, Color32::from_white_alpha(24))
                 } else {
-                    let cyc = (self.started.elapsed().as_secs_f32() % 1.6) / 1.6;
-                    let halo = p.dot.gamma_multiply(0.55 * (1.0 - cyc));
-                    ui.painter().circle_filled(c, 4.0 + 6.4 * cyc, halo);
-                    ui.painter().circle_filled(c, 4.0, p.dot);
-                }
+                    (Color32::WHITE, Color32::from_black_alpha(24))
+                };
+                ui.painter().rect_filled(pill, rounding, fill);
+                ui.painter().rect_stroke(pill, rounding, Stroke::new(1.0_f32, edge));
+                let c = pos2(pill.left() + 19.0, pill.center().y);
+                ui.painter().circle_filled(c, 3.5, if self.stopped { p.dot_stopped } else { p.dot });
                 let label_rect = egui::Rect::from_min_max(
                     pos2(pill.left() + 36.0, pill.center().y - 11.0),
                     pos2(pill.right() - 102.0, pill.center().y + 11.0),
@@ -571,224 +512,20 @@ pub fn run_overlay() -> eframe::Result<()> {
         },
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
+            let _ = REPAINT.set(cc.egui_ctx.clone());
             Ok(Box::new(Overlay {
                 text: String::new(),
                 stopped: false,
                 visible: true,
                 placed: None,
-                // The pane is white glass in both appearances, so its content keeps the
-                // light treatment (dark text); only the halo follows the system theme.
-                palette: Palette::for_mode(false),
-                glow_core: glow_texture(&cc.egui_ctx, "cut-overlay-glow-core", 6.0),
-                glow_bloom: glow_texture(&cc.egui_ctx, "cut-overlay-glow-bloom", 12.0),
-                glass: None,
-                glass_seen: Vec::new(),
+                // The pane is opaque, so its content follows the system appearance.
+                palette: Palette::current(),
                 dark: system_dark(),
                 theme_checked: Instant::now(),
-                started: Instant::now(),
-                pulse_at: None,
-                glass_at: Instant::now() - Duration::from_secs(1),
                 excluded: false,
-                capture_opened: std::env::var_os("CUT_UI_CAPTURE").is_some(),
             }))
         }),
     )
-}
-
-/// CUT_GLASS_OFF=1: skip the screen capture (screenshots and machines where capture is
-/// unavailable) and draw the pane as a plain translucent fill.
-fn glass_off() -> bool {
-    std::env::var_os("CUT_GLASS_OFF").is_some()
-}
-
-/// CUT_GLASS_FREEZE=<ms>: stop refreshing the backdrop after that many milliseconds.
-/// Lets a screenshot show the real frosted content while the window itself is capturable.
-fn glass_frozen(started: Instant) -> bool {
-    std::env::var("CUT_GLASS_FREEZE")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|ms| started.elapsed() >= Duration::from_millis(ms))
-}
-
-/// The glass tint: a bright pane in light mode, a smoked pane in dark mode.
-fn glass_tint(dark: bool) -> Color32 {
-    // Clear white glass in both appearances: the halo carries the theme, the pane stays a
-    // light frosted white so the content underneath is never hidden behind a dark slab.
-    let _ = dark;
-    // The blurred backdrop carries the colour; this veil is what makes it read as white
-    // glass rather than a hole in the page.
-    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-}
-
-/// A capsule-shaped textured mesh, so the frosted backdrop is clipped to the rounded ends
-/// instead of a rectangle, with a one-pixel feathered rim.
-fn glass_mesh(pill: egui::Rect, tex: egui::TextureId) -> egui::Mesh {
-    let center = pill.center();
-    let r = pill.height() * 0.5;
-    let uv = |p: egui::Pos2| pos2((p.x - pill.left()) / pill.width(), (p.y - pill.top()) / pill.height());
-    let mut mesh = egui::Mesh::with_texture(tex);
-    mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: uv(center), color: Color32::WHITE });
-    // Concentric rings: the outermost one samples the backdrop slightly zoomed, which
-    // bends the background near the rim the way a thick glass edge does.
-    let rings: [(f32, f32); 3] = [(0.56, 1.0), (0.82, 1.0), (1.0, 0.94)];
-    let steps = 20;
-    let per = 4 * (steps + 1);
-    let mut starts = Vec::with_capacity(rings.len());
-    for (scale, zoom) in rings {
-        starts.push(mesh.vertices.len() as u32);
-        for p in stadium_points(pill, r, steps) {
-            let pos = center + (p - center) * scale;
-            let sample = center + (p - center) * scale * zoom;
-            mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv(sample), color: Color32::WHITE });
-        }
-    }
-    // Center fan to the first ring.
-    for i in 0..per {
-        let a = 1 + i as u32;
-        let b = 1 + ((i + 1) % per) as u32;
-        mesh.add_triangle(0, a, b);
-    }
-    // Bridging rings.
-    for w in 0..starts.len() - 1 {
-        let (o, n) = (starts[w], starts[w + 1]);
-        for i in 0..per {
-            let j = (i + 1) % per;
-            let (a, b) = (o + i as u32, o + j as u32);
-            let (c, d) = (n + i as u32, n + j as u32);
-            mesh.add_triangle(a, b, c);
-            mesh.add_triangle(b, d, c);
-        }
-    }
-    // Feathered rim: fades the last pixel instead of a hard cut.
-    let feather = mesh.vertices.len() as u32;
-    for p in stadium_points(pill, r, steps) {
-        let pos = center + (p - center) * 1.025;
-        let sample = center + (p - center) * 0.955;
-        mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv(sample), color: Color32::TRANSPARENT });
-    }
-    let last = *starts.last().unwrap();
-    for i in 0..per {
-        let j = (i + 1) % per;
-        mesh.add_triangle(last + i as u32, last + j as u32, feather + i as u32);
-        mesh.add_triangle(last + j as u32, feather + j as u32, feather + i as u32);
-    }
-    mesh
-}
-
-/// The glossy rim of the glass: bright along the top, almost gone at the bottom, with a
-/// faint dark hairline so a white pane still reads as an edge on a white page.
-fn glass_rim(pill: egui::Rect, light: (u8, u8, u8)) -> egui::Mesh {
-    // The rim picks up a little of the halo's colour, so the capsule looks lit by its own
-    // glow instead of sitting next to it.
-    let mix = |v: u8| (255.0 * 0.74 + v as f32 * 0.26) as u8;
-    let (lr, lg, lb) = (mix(light.0), mix(light.1), mix(light.2));
-    let center = pill.center();
-    let r = pill.height() * 0.5;
-    let steps = 28;
-    let inner = 1.35 / r; // 1.35 px inset, as a fraction of the radius
-    let mut mesh = egui::Mesh::default();
-    let base = mesh.vertices.len() as u32;
-    let outer_pts = stadium_points(pill, r, steps);
-    for p in &outer_pts {
-        let t = ((p.y - pill.top()) / pill.height()).clamp(0.0, 1.0);
-        let a = (30.0 + 190.0 * (1.0 - t).powf(1.7)) as u8;
-        mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: egui::Pos2::ZERO, color: Color32::from_rgba_unmultiplied(lr, lg, lb, a) });
-    }
-    for p in &outer_pts {
-        let pos = center + (*p - center) * (1.0 - inner);
-        let t = ((pos.y - pill.top()) / pill.height()).clamp(0.0, 1.0);
-        let a = (16.0 + 104.0 * (1.0 - t).powf(1.7)) as u8;
-        mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::Pos2::ZERO, color: Color32::from_rgba_unmultiplied(lr, lg, lb, a) });
-    }
-    let per = outer_pts.len() as u32;
-    for i in 0..per {
-        let j = (i + 1) % per;
-        mesh.add_triangle(base + i, base + j, base + per + i);
-        mesh.add_triangle(base + j, base + per + j, base + per + i);
-    }
-    mesh
-}
-
-/// A soft white sheen over the top half: the "liquid" highlight of the glass.
-fn glass_sheen(pill: egui::Rect) -> egui::Mesh {
-    let center = pill.center();
-    let r = pill.height() * 0.5;
-    let steps = 24;
-    let pts = stadium_points(pill, r, steps);
-    let top_count = 2 * (steps + 1);
-    let mut mesh = egui::Mesh::default();
-    mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: egui::Pos2::ZERO, color: Color32::TRANSPARENT });
-    for p in pts.iter().take(top_count) {
-        let t = ((p.y - pill.top()) / pill.height()).clamp(0.0, 1.0);
-        let a = (24.0 * (1.0 - t * 2.0).max(0.0)) as u8;
-        mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: egui::Pos2::ZERO, color: Color32::from_rgba_unmultiplied(255, 255, 255, a) });
-    }
-    for i in 1..top_count as u32 {
-        mesh.add_triangle(0, i, i + 1);
-    }
-    mesh
-}
-
-/// Perimeter of a stadium (rounded rectangle with radius = half its height).
-fn stadium_points(rect: egui::Rect, r: f32, steps: usize) -> Vec<egui::Pos2> {
-    use std::f32::consts::PI;
-    let corners = [
-        (pos2(rect.left() + r, rect.top() + r), PI, 1.5 * PI),
-        (pos2(rect.right() - r, rect.top() + r), 1.5 * PI, 2.0 * PI),
-        (pos2(rect.right() - r, rect.bottom() - r), 0.0, 0.5 * PI),
-        (pos2(rect.left() + r, rect.bottom() - r), 0.5 * PI, PI),
-    ];
-    let mut pts = Vec::with_capacity(steps * 4);
-    for (c, a0, a1) in corners {
-        for i in 0..=steps {
-            let a = a0 + (a1 - a0) * i as f32 / steps as f32;
-            pts.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
-        }
-    }
-    pts
-}
-
-impl Overlay {
-    /// Keep the frosted backdrop under the capsule up to date: capture the screen behind it
-    /// (our window is excluded from capture), blur it by hand, upload when it changed.
-    #[cfg(windows)]
-    fn refresh_glass(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let Some((wx, wy)) = window_origin(frame) else { return };
-        let ppp = ctx.pixels_per_point();
-        let x = wx + (GLOW * ppp).round() as i32;
-        let y = wy + (GLOW * ppp).round() as i32;
-        let w = (PILL_W * ppp).round() as i32;
-        let h = (PILL_H * ppp).round() as i32;
-        let Some(raw) = capture_rect(x, y, w, h) else { return };
-        let image = frost(&raw, w as usize, h as usize);
-        if image.pixels == self.glass_seen {
-            return;
-        }
-        match &mut self.glass {
-            Some(tex) => tex.set(image.clone(), egui::TextureOptions::LINEAR),
-            None => self.glass = Some(ctx.load_texture("cut-overlay-glass", image.clone(), egui::TextureOptions::LINEAR)),
-        }
-        // CUT_GLASS_DUMP=1: drop the frosted backdrop to a file for inspection.
-        if std::env::var_os("CUT_GLASS_DUMP").is_some() {
-            let [w, h] = image.size;
-            let mut out = image::RgbaImage::new(w as u32, h as u32);
-            for (i, c) in image.pixels.iter().enumerate() {
-                out.put_pixel((i % w) as u32, (i / w) as u32, image::Rgba([c.r(), c.g(), c.b(), 255]));
-            }
-            let _ = out.save(std::env::temp_dir().join("cut-glass.png"));
-        }
-        self.glass_seen = image.pixels;
-    }
-}
-
-#[cfg(windows)]
-fn window_origin(frame: &eframe::Frame) -> Option<(i32, i32)> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    let hwnd = window_hwnd(frame)?;
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
-    Some((rect.left, rect.top))
 }
 
 #[cfg(windows)]
@@ -801,160 +538,6 @@ fn window_hwnd(frame: &eframe::Frame) -> Option<windows::Win32::Foundation::HWND
         }
     }
     None
-}
-
-/// CUT_UI_CAPTURE_AFTER=<ms>: start excluded (the frost sees the real desktop), then let
-/// screenshots see the window once the backdrop is frozen.
-#[cfg(windows)]
-fn open_capture(frame: &eframe::Frame) {
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_NONE};
-    if let Some(hwnd) = window_hwnd(frame) {
-        unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-        }
-    }
-}
-
-/// The pixels of a screen rectangle (BGRA from GDI), row-major.
-#[cfg(windows)]
-fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<Color32>> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
-    };
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    unsafe {
-        let desktop = HWND::default();
-        let screen = GetDC(desktop);
-        if screen.is_invalid() {
-            return None;
-        }
-        let mem = CreateCompatibleDC(screen);
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        let old = SelectObject(mem, bmp);
-        let ok = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY).is_ok();
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
-        SelectObject(mem, old);
-        let _ = DeleteObject(bmp);
-        let _ = DeleteDC(mem);
-        ReleaseDC(desktop, screen);
-        if !ok || lines == 0 {
-            return None;
-        }
-        let mut out = Vec::with_capacity((w * h) as usize);
-        for i in 0..(w * h) as usize {
-            out.push(Color32::from_rgb(buf[i * 4 + 2], buf[i * 4 + 1], buf[i * 4]));
-        }
-        Some(out)
-    }
-}
-
-/// Shrink, blur and desaturate — the frosted part of the glass.
-fn frost(src: &[Color32], w: usize, h: usize) -> egui::ColorImage {
-    let f = 2usize;
-    let dw = (w / f).max(1);
-    let dh = (h / f).max(1);
-    let mut small = vec![(0u32, 0u32, 0u32); dw * dh];
-    for y in 0..dh {
-        for x in 0..dw {
-            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
-            for yy in 0..f {
-                for xx in 0..f {
-                    let sx = (x * f + xx).min(w.saturating_sub(1));
-                    let sy = (y * f + yy).min(h.saturating_sub(1));
-                    let c = src[sy * w + sx];
-                    r += c.r() as u32;
-                    g += c.g() as u32;
-                    b += c.b() as u32;
-                    n += 1;
-                }
-            }
-            small[y * dw + x] = (r / n, g / n, b / n);
-        }
-    }
-    // A true Gaussian: the page behind melts into colour and large shapes, so its text
-    // never fights the capsule's own text. This is the frosted part of the glass.
-    small = gaussian_blur(&small, dw, dh, 4.0);
-    let mut pixels = Vec::with_capacity(dw * dh);
-    for (r, g, b) in small {
-        // Glass keeps the colours of what is behind it: lift saturation a little and
-        // pull only a few percent towards white, instead of washing everything out.
-        let luma = (r * 77 + g * 150 + b * 29) >> 8;
-        // Vibrancy: keep the colours of the page, and stretch the contrast a little so
-        // the soft shapes behind the glass still read instead of turning into milk.
-        let mix = |c: u32| {
-            let v = luma as f32 + (c as f32 - luma as f32) * 1.22;
-            let v = 255.0 + (v - 255.0) * 1.18;
-            (v * 0.99 + 255.0 * 0.01).clamp(0.0, 255.0) as u8
-        };
-        pixels.push(Color32::from_rgb(mix(r), mix(g), mix(b)));
-    }
-    egui::ColorImage { size: [dw, dh], pixels }
-}
-
-fn gaussian_blur(img: &[(u32, u32, u32)], w: usize, h: usize, sigma: f32) -> Vec<(u32, u32, u32)> {
-    let radius = (sigma * 3.0).ceil() as i32;
-    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
-    let mut total = 0.0f32;
-    for i in -radius..=radius {
-        let v = (-(i * i) as f32 / (2.0 * sigma * sigma)).exp();
-        kernel.push(v);
-        total += v;
-    }
-    for k in &mut kernel {
-        *k /= total;
-    }
-    let row = |src: &[(u32, u32, u32)], y: usize, x: i32| -> (u32, u32, u32) {
-        let sx = x.clamp(0, w as i32 - 1) as usize;
-        src[y * w + sx]
-    };
-    let mut tmp = vec![(0u32, 0u32, 0u32); w * h];
-    for y in 0..h {
-        for x in 0..w as i32 {
-            let (mut r, mut g, mut b) = (0f32, 0f32, 0f32);
-            for (ki, k) in kernel.iter().enumerate() {
-                let (rr, gg, bb) = row(img, y, x + ki as i32 - radius);
-                r += rr as f32 * k;
-                g += gg as f32 * k;
-                b += bb as f32 * k;
-            }
-            tmp[y * w + x as usize] = (r as u32, g as u32, b as u32);
-        }
-    }
-    let col = |src: &[(u32, u32, u32)], x: usize, y: i32| -> (u32, u32, u32) {
-        let sy = y.clamp(0, h as i32 - 1) as usize;
-        src[sy * w + x]
-    };
-    let mut out = vec![(0u32, 0u32, 0u32); w * h];
-    for y in 0..h as i32 {
-        for x in 0..w {
-            let (mut r, mut g, mut b) = (0f32, 0f32, 0f32);
-            for (ki, k) in kernel.iter().enumerate() {
-                let (rr, gg, bb) = col(&tmp, x, y + ki as i32 - radius);
-                r += rr as f32 * k;
-                g += gg as f32 * k;
-                b += bb as f32 * k;
-            }
-            out[y as usize * w + x] = (r as u32, g as u32, b as u32);
-        }
-    }
-    out
 }
 
 /// One-time window setup for the status capsule: no system border, quiet capture
@@ -991,109 +574,6 @@ fn overlay_window(frame: &eframe::Frame) {
             }
         }
     }
-}
-
-/// Builds the halo once: a Gaussian falloff from the capsule's rounded-rectangle SDF,
-/// stored as a white texture whose alpha carries the shape. Each frame only tints it.
-fn glow_texture(ctx: &egui::Context, name: &str, sigma: f32) -> egui::TextureHandle {
-    let w = OVERLAY_SIZE[0] as usize;
-    let h = OVERLAY_SIZE[1] as usize;
-    let mut img = egui::ColorImage::new([w, h], Color32::TRANSPARENT);
-    let hw = PILL_W * 0.5;
-    let hh = PILL_H * 0.5;
-    let r = PILL_H * 0.5;
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.5;
-    for y in 0..h {
-        for x in 0..w {
-            let px = x as f32 + 0.5 - cx;
-            let py = y as f32 + 0.5 - cy;
-            // Signed distance to a stadium (the capsule): 0 on its edge, <0 inside.
-            let qx = px.abs() - (hw - r);
-            let qy = py.abs() - (hh - r);
-            let outside = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt();
-            let d = outside + qx.max(qy).min(0.0) - r;
-            if d <= 0.0 {
-                continue;
-            }
-            let a = (-(d * d) / (2.0 * sigma * sigma)).exp();
-            if a < 0.002 {
-                continue;
-            }
-            // A little grain in the falloff: 8-bit alpha bands into rings on a large soft
-            // glow, and that banding is what reads as plastic. Dither it away.
-            let n = ((x as f32 * 12.9898 + y as f32 * 78.233).sin() * 43758.5453).fract().abs();
-            // Fade the last pixels to zero so a wide bloom does not end in a hard rectangle
-            // at the window edge.
-            let edge = (x as f32).min((w - 1 - x) as f32).min(y as f32).min((h - 1 - y) as f32);
-            let mask = (edge / 12.0).clamp(0.0, 1.0);
-            // End the halo on a capsule offset from the pill instead of on the window
-            // rectangle: its silhouette stays a stadium at every distance, so no square
-            // outline can show up around the glow.
-            let fade = ((32.0 - d) / 10.0).clamp(0.0, 1.0);
-            let a = (a * (0.965 + 0.07 * n) * mask * mask * (3.0 - 2.0 * mask) * fade * fade * (3.0 - 2.0 * fade)).min(1.0);
-            img[(x, y)] = Color32::from_rgba_unmultiplied(255, 255, 255, (a * 255.0) as u8);
-        }
-    }
-    ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
-}
-
-/// Tint for the halo: one palette on dark desktops (emitted light) and one on light ones
-/// (a coloured shadow), always following the system appearance.
-fn glow_palette(t: f32, pulse: f32, stopped: bool, dark: bool) -> (Color32, Color32, (u8, u8, u8)) {
-    let tau = std::f32::consts::TAU;
-    if stopped {
-        let a = 0.16 + 0.05 * (0.5 + 0.5 * (t * tau / 3.6).sin());
-        return (
-            Color32::from_rgba_unmultiplied(255, 214, 210, (a * 230.0) as u8),
-            Color32::from_rgba_unmultiplied(214, 64, 52, (a * 150.0) as u8),
-            (255, 196, 190),
-        );
-    }
-    // Two drifts at different speeds so the hue never reads as an obvious loop.
-    let breath = 0.5 + 0.5 * (t * tau / 4.6).sin();
-    let hue = if dark {
-        // Dark desktop: blue drifting into violet.
-        0.600 + 0.080 * (t * tau / 9.0).sin() + 0.020 * (t * tau / 3.1).sin() + 0.030 * pulse
-    } else {
-        // Light desktop: a warm violet-pink shadow reads on a white page; a cool cyan at
-        // low alpha disappears into it.
-        0.840 + 0.055 * (t * tau / 10.5).sin() + 0.018 * (t * tau / 3.4).sin() + 0.025 * pulse
-    };
-    // Light has a white-hot core and a saturated outer bloom, the way a real glow reads;
-    // a single flat colour is exactly what looks like plastic.
-    let bloom_hue = hue + if dark { 0.055 } else { 0.045 };
-    let (cr, cg, cb) = hsv_rgb(hue, if dark { 0.34 } else { 0.28 }, 1.0);
-    let (br, bg, bb) = hsv_rgb(bloom_hue, if dark { 0.96 } else { 0.80 }, 1.0);
-    let (a_core, a_bloom) = if dark {
-        ((0.12 + 0.19 * breath + 0.42 * pulse).min(0.82), (0.10 + 0.18 * breath + 0.30 * pulse).min(0.60))
-    } else {
-        // A coloured shadow needs more body than emitted light to register on white.
-        ((0.14 + 0.20 * breath + 0.40 * pulse).min(0.78), (0.13 + 0.20 * breath + 0.32 * pulse).min(0.62))
-    };
-    (
-        Color32::from_rgba_unmultiplied(cr, cg, cb, (a_core * 255.0) as u8),
-        Color32::from_rgba_unmultiplied(br, bg, bb, (a_bloom * 255.0) as u8),
-        hsv_rgb(hue, 0.55, 1.0),
-    )
-}
-
-fn hsv_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let i = h.floor() as i32;
-    let f = h - i as f32;
-    let p = v * (1.0 - s);
-    let q = v * (1.0 - s * f);
-    let t = v * (1.0 - s * (1.0 - f));
-    let (r, g, b) = match i % 6 {
-        0 => (v, t, p),
-        1 => (q, v, p),
-        2 => (p, v, t),
-        3 => (p, q, v),
-        4 => (t, p, v),
-        _ => (v, p, q),
-    };
-    ((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
 }
 
 /// The overlay window is larger than the capsule (the halo needs room), so hit-testing
